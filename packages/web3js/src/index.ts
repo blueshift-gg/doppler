@@ -1,21 +1,25 @@
 // @solana/web3.js 3 client for Doppler feeds: `load` a manifest, `deploy` once, then `update`, `read`, `subscribe`.
 
-import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, rentExempt } from '../../core/index.js';
+import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, transactionConfig } from '../../core/index.js';
 import type { Budget, Field, FieldLike, Manifest, Payload, Reading } from '../../core/index.js';
 import {
-  ComputeBudgetProgram,
   Connection,
   LoaderV3Program,
   PublicKey,
   SystemProgram,
-  Transaction,
   TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from '@solana/web3.js';
 import type { Signer, TransactionSignature } from '@solana/web3.js';
 
-export type { Budget, Feed, Field, FieldLike, Manifest, Payload, Reading, Ty } from '../../core/index.js';
+export { transactionConfig } from '../../core/index.js';
+export type { Budget, Feed, Field, FieldLike, Manifest, Payload, Reading, TransactionConfig, Ty } from '../../core/index.js';
 
-/** `unitPrice` is the priority fee in micro-lamports per compute unit. */
+/**
+ * `unitPrice` is the priority fee in micro-lamports per compute unit; `send` converts it to the
+ * total priority fee a transaction v1 message carries.
+ */
 export type SendOptions = { rpc: Connection; unitPrice: number | bigint };
 /** The raw update instruction, which the admin signs, and its budget. */
 export type UpdateInstruction = { instruction: TransactionInstruction; budget: Budget };
@@ -37,23 +41,28 @@ function immutable(setAuthority: TransactionInstruction): TransactionInstruction
   return setAuthority;
 }
 
-/** The compute budget `send` sets, then the instructions. */
-function budgeted(unitPrice: number | bigint, budget: Budget, instructions: TransactionInstruction[]): TransactionInstruction[] {
-  return [
-    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: unitPrice }),
-    ComputeBudgetProgram.setLoadedAccountsDataSizeLimit({ accountDataSizeLimit: budget.requestedLoadedBytes }),
-    ComputeBudgetProgram.setComputeUnitLimit({ units: budget.requestedComputeUnits }),
-    ...instructions,
-  ];
-}
-
-async function send(rpc: Connection, signers: readonly Signer[], feePayer: PublicKey, instructions: TransactionInstruction[]): Promise<TransactionSignature> {
+/**
+ * Send one transaction v1: the budget and priority fee travel in the message, so the instructions
+ * are exactly the ones given.
+ */
+async function send(
+  rpc: Connection,
+  signers: readonly Signer[],
+  feePayer: PublicKey,
+  budget: Budget,
+  instructions: TransactionInstruction[],
+): Promise<TransactionSignature> {
   const lifetime = await rpc.getLatestBlockhash();
-  const transaction = new Transaction({ feePayer, ...lifetime }).add(...instructions);
-  const message = transaction.compileMessage();
-  const required = message.accountKeys.slice(0, message.header.numRequiredSignatures);
-  await transaction.sign(...required.map((key) => expect(signers, key)));
-  const signature = await rpc.sendRawTransaction(await transaction.serialize());
+  const message = new TransactionMessage({
+    payerKey: feePayer,
+    recentBlockhash: lifetime.blockhash,
+    instructions,
+    transactionConfig: transactionConfig(budget),
+  }).compileToV1Message();
+  const transaction = new VersionedTransaction(message);
+  const required = message.staticAccountKeys.slice(0, message.header.numRequiredSignatures);
+  await transaction.sign(required.map((key) => expect(signers, key)), { lastValidBlockHeight: lifetime.lastValidBlockHeight });
+  const signature = await rpc.sendRawTransaction(transaction.serialize());
   const { value } = await rpc.confirmTransaction({ signature, ...lifetime });
   if (value.err) throw new Error(`transaction ${signature} failed: ${JSON.stringify(value.err)}`);
   return signature;
@@ -151,7 +160,7 @@ export class Update<F extends readonly FieldLike[]> {
     const d = this.doppler;
     expect(signers, d.admin);
     const { instruction, budget } = this.instruction();
-    return send(d.options.rpc, signers, d.admin, budgeted(d.options.unitPrice, budget, [instruction]));
+    return send(d.options.rpc, signers, d.admin, budget, [instruction]);
   }
 }
 
@@ -170,14 +179,19 @@ export class Deploy<F extends readonly FieldLike[]> {
     const [programdata] = await PublicKey.findProgramAddress([d.program.toBytes()], loader);
     const bufferLen = BUFFER_HEADER + elf.length;
     const feedLen = HEADER + d.feed.size;
-    const create = (newAccountPubkey: PublicKey, seed: string, space: number, programId: PublicKey) =>
-      SystemProgram.createAccountWithSeed({ fromPubkey: d.admin, newAccountPubkey, basePubkey: d.admin, seed, lamports: rentExempt(space), space, programId });
+    const [bufferRent, programRent, feedRent] = await Promise.all([
+      d.options.rpc.getMinimumBalanceForRentExemption(bufferLen),
+      d.options.rpc.getMinimumBalanceForRentExemption(PROGRAM_LEN),
+      d.options.rpc.getMinimumBalanceForRentExemption(feedLen),
+    ]);
+    const create = (newAccountPubkey: PublicKey, seed: string, space: number, lamports: bigint, programId: PublicKey) =>
+      SystemProgram.createAccountWithSeed({ fromPubkey: d.admin, newAccountPubkey, basePubkey: d.admin, seed, lamports, space, programId });
     return {
       instructions: [
-        create(buffer, BUFFER_SEED, bufferLen, loader),
+        create(buffer, BUFFER_SEED, bufferLen, bufferRent, loader),
         LoaderV3Program.initializeBuffer({ sourceAccount: buffer, bufferAuthority: d.admin }),
         LoaderV3Program.write({ bufferAccount: buffer, bufferAuthority: d.admin, offset: 0, bytes: elf }),
-        create(d.program, d.manifest.seed, PROGRAM_LEN, loader),
+        create(d.program, d.manifest.seed, PROGRAM_LEN, programRent, loader),
         LoaderV3Program.deployWithMaxDataLen({
           payerAccount: d.admin,
           programDataAccount: programdata,
@@ -187,7 +201,7 @@ export class Deploy<F extends readonly FieldLike[]> {
           maxDataLen: BigInt(elf.length),
         }),
         immutable(LoaderV3Program.setAuthority({ bufferOrProgramDataAccount: programdata, currentAuthority: d.admin })),
-        create(d.address, FEED_SEED, feedLen, d.program),
+        create(d.address, FEED_SEED, feedLen, feedRent, d.program),
       ],
       budget: d.feed.deployBudget(d.options.unitPrice),
     };
@@ -198,6 +212,6 @@ export class Deploy<F extends readonly FieldLike[]> {
     const d = this.doppler;
     expect(signers, d.admin);
     const { instructions, budget } = await this.instructions();
-    return send(d.options.rpc, signers, d.admin, budgeted(d.options.unitPrice, budget, instructions));
+    return send(d.options.rpc, signers, d.admin, budget, instructions);
   }
 }

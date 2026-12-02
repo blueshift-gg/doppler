@@ -14,12 +14,12 @@ export const BUFFER_HEADER = 4 + 1 + 32;
 /** Loader-v3 program: tag, programdata address. */
 export const PROGRAM_LEN = 4 + 32;
 
-/** `DEFAULT_COMPUTE_UNITS` of the system and compute-budget builtins. */
+/** `DEFAULT_COMPUTE_UNITS` of the system program, for the top-level `create_account`s and the loader's `create_account` CPI. */
 const BUILTIN_IX_CU = 150;
 /**
  * A deploy's own units: three `create_account`s, the loader's `create_account` CPI, and four loader-v3
- * instructions at 2_370 each. Measured at 10_230 with the price instruction on surfpool 1.5.0 for 328,
- * 336 and 360-byte programs; pinned by the live tests.
+ * instructions at 2_370 each. Measured at 10_080 on surfpool 1.8.0 for 328, 392 and 336-byte programs;
+ * pinned by the live tests.
  */
 const DEPLOY_CU = 4 * BUILTIN_IX_CU + 4 * 2_370;
 /**
@@ -29,16 +29,15 @@ const DEPLOY_CU = 4 * BUILTIN_IX_CU + 4 * 2_370;
 const DEPLOY_LOADED_DATA = 21 + 37 + 17 + 40;
 /** SIMD-0186. */
 const ACCOUNT_OVERHEAD = 64;
-const COMPUTE_BUDGET_PROGRAM_LEN = 'compute_budget_program'.length;
+/**
+ * SIMD-0385 v1 transaction-size limit. web3.js 3.2.1 does not export this protocol constant, so
+ * keep it here for clients and tests that need the v1 cap rather than the legacy packet size.
+ */
+export const V1_TRANSACTION_SIZE_LIMIT = 4096;
 /** `FeeStructure::default()`. */
 const LAMPORTS_PER_SIGNATURE = 5_000n;
 /** The header is a u64. */
 const MAX_SEQUENCE = (1n << 64n) - 1n;
-
-/** `Rent::default().minimum_balance`: `(ACCOUNT_STORAGE_OVERHEAD + bytes) * DEFAULT_LAMPORTS_PER_BYTE` (solana-rent). */
-export function rentExempt(bytes: number): bigint {
-  return BigInt(128 + bytes) * 6960n;
-}
 
 const TYPES = {
   u8: { size: 1, signed: false },
@@ -80,19 +79,36 @@ export type Payload<F extends readonly FieldLike[]> = { [K in F[number] as K['na
 /** `sequence` is whatever the publisher writes; the clients write unix milliseconds. */
 export type Reading<T> = { sequence: bigint; value: T };
 
+/** The message-level config a v1 transaction carries instead of compute-budget instructions. */
+export type TransactionConfig = {
+  computeUnitLimit: number;
+  loadedAccountsDataSizeLimit: number;
+  priorityFeeLamports: bigint;
+};
+
 /**
- * What an update needs. `computeUnits` and `loadedBytes` are the instruction's own: the program's units,
- * and its program, programdata and feed at SIMD-0186's 64 bytes plus data. The `requested` pair is what
- * `send` sets for a transaction holding only the update: three compute-budget builtins at 150 units, and
- * the payer and the compute-budget program. `lamports` is that transaction's fee at the unit price.
+ * The resources and fee for one Doppler transaction. `computeUnits` and `loadedBytes` are exactly what
+ * the v1 message config sets for a transaction holding only the Doppler instructions and using the admin
+ * as fee payer; `loadedBytes` includes the auto-loaded programdata account on an update, and on a deploy
+ * includes the payer while conservatively counting created accounts. `priorityFee` is
+ * `ceil(unitPrice * computeUnits / 1e6)` lamports, and `lamports` is the total fee: 5,000 per signature
+ * plus `priorityFee`.
  */
 export type Budget = {
   computeUnits: number;
   loadedBytes: number;
-  requestedComputeUnits: number;
-  requestedLoadedBytes: number;
+  priorityFee: bigint;
   lamports: bigint;
 };
+
+/** The message config for a budget, shared by both clients and usable in a transaction of your own. */
+export function transactionConfig(budget: Budget): TransactionConfig {
+  return {
+    computeUnitLimit: budget.computeUnits,
+    loadedAccountsDataSizeLimit: budget.loadedBytes,
+    priorityFeeLamports: budget.priorityFee,
+  };
+}
 
 const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
@@ -136,15 +152,13 @@ function base58(bytes: Uint8Array): string {
 type Slot = { name: string; type: Ty; len: number; offset: number };
 
 /** `unitPrice` is micro-lamports per compute unit; the fee is `5000` per signature plus `ceil(unitPrice * units / 1e6)`. */
-function budget(computeUnits: number, loadedBytes: number, signatures: number, unitPrice: number | bigint): Budget {
-  const requestedComputeUnits = computeUnits + 3 * BUILTIN_IX_CU;
-  const priority = (BigInt(unitPrice) * BigInt(requestedComputeUnits) + 999_999n) / 1_000_000n;
+function budget(computeUnits: number, loadedBytes: number, unitPrice: number | bigint): Budget {
+  const priorityFee = (BigInt(unitPrice) * BigInt(computeUnits) + 999_999n) / 1_000_000n;
   return {
     computeUnits,
     loadedBytes,
-    requestedComputeUnits,
-    requestedLoadedBytes: loadedBytes + 2 * ACCOUNT_OVERHEAD + COMPUTE_BUDGET_PROGRAM_LEN,
-    lamports: BigInt(signatures) * LAMPORTS_PER_SIGNATURE + priority,
+    priorityFee,
+    lamports: LAMPORTS_PER_SIGNATURE + priorityFee,
   };
 }
 
@@ -235,12 +249,12 @@ export class Feed<F extends readonly FieldLike[] = readonly Field[]> {
   /** One update: the program, its programdata and the feed; the admin signs. */
   updateBudget(unitPrice: number | bigint): Budget {
     const programdata = PROGRAMDATA_HEADER + this.elf().length;
-    return budget(updateCu(this.size), 3 * ACCOUNT_OVERHEAD + PROGRAM_LEN + programdata + HEADER + this.size, 1, unitPrice);
+    return budget(updateCu(this.size), 4 * ACCOUNT_OVERHEAD + PROGRAM_LEN + programdata + HEADER + this.size, unitPrice);
   }
 
   /** One deploy: buffer, program, programdata, feed, the system and loader programs, two sysvars; the admin signs. */
   deployBudget(unitPrice: number | bigint): Budget {
-    return budget(DEPLOY_CU, 8 * ACCOUNT_OVERHEAD + DEPLOY_LOADED_DATA, 1, unitPrice);
+    return budget(DEPLOY_CU, 9 * ACCOUNT_OVERHEAD + DEPLOY_LOADED_DATA, unitPrice);
   }
 
   /** Update instruction data, which is also the feed account layout. */

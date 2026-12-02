@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import vectors from '../../doppler/tests/vectors.json' with { type: 'json' };
-import { BUFFER_HEADER, Feed, HEADER, PROGRAM_LEN, rentExempt, updateCu } from './index.js';
+import { Feed, HEADER, transactionConfig, updateCu } from './index.js';
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 const fromHex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], (b) => parseInt(b, 16));
@@ -30,30 +30,26 @@ test('price round trips through the wire format with the exact budgets', async (
   const data = feed.encode(vectors.price.sequence, value);
   expect(hex(data)).toBe(vectors.price.data);
   expect(feed.decode(fromHex(vectors.price.data), program)).toEqual({ sequence: 5n, value });
-  expect(feed.updateBudget(1000)).toEqual({
-    computeUnits: 25,
-    loadedBytes: vectors.price.loadedBytes - 2 * 64 - 22,
-    requestedComputeUnits: vectors.price.computeUnits,
-    requestedLoadedBytes: vectors.price.loadedBytes,
-    lamports: 5_001n,
+  const update = feed.updateBudget(1000);
+  expect(update).toEqual({
+    computeUnits: vectors.price.computeUnits,
+    loadedBytes: vectors.price.loadedBytes,
+    priorityFee: BigInt(vectors.price.priorityFee),
+    lamports: BigInt(vectors.price.lamports),
+  });
+  expect(transactionConfig(update)).toEqual({
+    computeUnitLimit: vectors.price.computeUnits,
+    loadedAccountsDataSizeLimit: vectors.price.loadedBytes,
+    priorityFeeLamports: 1n,
   });
   expect(feed.updateBudget(0).lamports).toBe(5_000n);
-  expect(feed.updateBudget(1_000_000).lamports).toBe(5_000n + BigInt(vectors.price.computeUnits));
+  expect(feed.updateBudget(1_000_000).lamports).toBe(5_000n + 25n);
   expect(feed.deployBudget(1000)).toEqual({
     computeUnits: 10_080,
-    loadedBytes: 8 * 64 + 21 + 37 + 17 + 40,
-    requestedComputeUnits: 10_530,
-    requestedLoadedBytes: 10 * 64 + 21 + 37 + 17 + 40 + 22,
+    loadedBytes: 9 * 64 + 21 + 37 + 17 + 40,
+    priorityFee: 11n,
     lamports: 5_011n,
   });
-});
-
-test('the rent of a deploy matches the vectors', async () => {
-  const feed = await Feed.load({ admin, seed, fields: price });
-  const elf = feed.elf().length;
-  expect(rentExempt(PROGRAM_LEN)).toBe(BigInt(vectors.deploy.programLamports));
-  expect(rentExempt(BUFFER_HEADER + elf)).toBe(BigInt(vectors.deploy.bufferLamports));
-  expect(rentExempt(HEADER + feed.size)).toBe(BigInt(vectors.deploy.feedLamports));
 });
 
 test('every type and arrays round trip', async () => {

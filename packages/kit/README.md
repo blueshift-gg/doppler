@@ -15,5 +15,9 @@ const { instruction, budget } = doppler.update(Date.now(), value).instruction();
 const { instructions } = await doppler.deploy().instructions([admin]);
 ```
 
-Peer dependencies: `@solana/kit`, `@solana-program/loader-v3`, `@solana-program/system`,
-`@solana-program/compute-budget`. The full guide is in the repository README.
+Every `send` builds a transaction v1 (SIMD-0385); the limits and priority fee are in the message
+config, not in compute-budget instructions. The validator and RPC nodes need Agave 4.2.2 or newer
+(surfpool 1.8.0 or newer locally).
+
+Peer dependencies: `@solana/kit`, `@solana-program/loader-v3`, `@solana-program/system`.
+The full guide is in the repository README.

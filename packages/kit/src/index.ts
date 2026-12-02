@@ -1,6 +1,6 @@
 // @solana/kit client for Doppler feeds: `load` a manifest, `deploy` once, then `update`, `read`, `subscribe`.
 
-import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, rentExempt } from '../../core/index.js';
+import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, transactionConfig } from '../../core/index.js';
 import type { Budget, Field, FieldLike, Manifest, Payload, Reading } from '../../core/index.js';
 import {
   AccountRole,
@@ -15,6 +15,7 @@ import {
   getProgramDerivedAddress,
   getSignatureFromTransaction,
   pipe,
+  setTransactionMessageConfig,
   setTransactionMessageFeePayerSigner,
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners,
@@ -25,6 +26,7 @@ import type {
   GetAccountInfoApi,
   GetBlockHeightApi,
   GetLatestBlockhashApi,
+  GetMinimumBalanceForRentExemptionApi,
   GetSignatureStatusesApi,
   Instruction,
   Rpc,
@@ -34,11 +36,6 @@ import type {
   TransactionSigner,
 } from '@solana/kit';
 import {
-  getSetComputeUnitLimitInstruction,
-  getSetComputeUnitPriceInstruction,
-  getSetLoadedAccountsDataSizeLimitInstruction,
-} from '@solana-program/compute-budget';
-import {
   LOADER_V3_PROGRAM_ADDRESS,
   getDeployWithMaxDataLenInstruction,
   getInitializeBufferInstruction,
@@ -47,12 +44,21 @@ import {
 } from '@solana-program/loader-v3';
 import { getCreateAccountWithSeedInstruction } from '@solana-program/system';
 
-export type { Budget, Feed, Field, FieldLike, Manifest, Payload, Reading, Ty } from '../../core/index.js';
+export { transactionConfig } from '../../core/index.js';
+export type { Budget, Feed, Field, FieldLike, Manifest, Payload, Reading, TransactionConfig, Ty } from '../../core/index.js';
 
 export type DopplerRpc = Rpc<
-  GetAccountInfoApi & GetLatestBlockhashApi & SendTransactionApi & GetSignatureStatusesApi & GetBlockHeightApi
+  GetAccountInfoApi &
+    GetLatestBlockhashApi &
+    GetMinimumBalanceForRentExemptionApi &
+    SendTransactionApi &
+    GetSignatureStatusesApi &
+    GetBlockHeightApi
 >;
-/** `unitPrice` is the priority fee in micro-lamports per compute unit. */
+/**
+ * `unitPrice` is the priority fee in micro-lamports per compute unit; `send` converts it to the
+ * total priority fee a transaction v1 message carries.
+ */
 export type SendOptions = { rpc: DopplerRpc; unitPrice: number | bigint };
 /** The raw update instruction, which the admin signs, and its budget. */
 export type UpdateInstruction = { instruction: Instruction; budget: Budget };
@@ -73,22 +79,22 @@ function immutable<T extends Instruction>(setAuthority: T): T {
   return { ...setAuthority, accounts: setAuthority.accounts?.slice(0, 2) };
 }
 
-/** The compute budget `send` sets, then the instructions. */
-function budgeted(unitPrice: number | bigint, budget: Budget, instructions: readonly Instruction[]): Instruction[] {
-  return [
-    getSetComputeUnitPriceInstruction({ microLamports: unitPrice }),
-    getSetLoadedAccountsDataSizeLimitInstruction({ accountDataSizeLimit: budget.requestedLoadedBytes }),
-    getSetComputeUnitLimitInstruction({ units: budget.requestedComputeUnits }),
-    ...instructions,
-  ];
-}
-
-async function send(rpc: DopplerRpc, payer: TransactionSigner, instructions: readonly Instruction[]): Promise<Signature> {
+/**
+ * Send one transaction v1: the budget and priority fee travel in the message, so the instructions
+ * are appended exactly as given.
+ */
+async function send(
+  rpc: DopplerRpc,
+  payer: TransactionSigner,
+  budget: Budget,
+  instructions: readonly Instruction[],
+): Promise<Signature> {
   const { value: lifetime } = await rpc.getLatestBlockhash().send();
   const transactionMessage = pipe(
-    createTransactionMessage({ version: 'legacy' }),
+    createTransactionMessage({ version: 1 }),
     (m) => setTransactionMessageFeePayerSigner(payer, m),
     (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
+    (m) => setTransactionMessageConfig(transactionConfig(budget), m),
     (m) => appendTransactionMessageInstructions(instructions, m),
   );
   const transaction = await signTransactionMessageWithSigners(transactionMessage);
@@ -196,7 +202,7 @@ export class Update<F extends readonly FieldLike[]> {
     const d = this.doppler;
     const admin = expect(signers, d.admin);
     const { instruction, budget } = this.instruction();
-    return send(d.options.rpc, admin, budgeted(d.options.unitPrice, budget, [instruction]));
+    return send(d.options.rpc, admin, budget, [instruction]);
   }
 }
 
@@ -216,14 +222,19 @@ export class Deploy<F extends readonly FieldLike[]> {
     const [programdata] = await getProgramDerivedAddress({ programAddress: loader, seeds: [getAddressEncoder().encode(d.program)] });
     const bufferLen = BUFFER_HEADER + elf.length;
     const feedLen = HEADER + d.feed.size;
-    const create = (newAccount: Address, seed: string, space: number, programAddress: Address) =>
-      getCreateAccountWithSeedInstruction({ payer: admin, newAccount, base: admin.address, seed, amount: rentExempt(space), space, programAddress });
+    const [bufferRent, programRent, feedRent] = await Promise.all([
+      d.options.rpc.getMinimumBalanceForRentExemption(BigInt(bufferLen)).send(),
+      d.options.rpc.getMinimumBalanceForRentExemption(BigInt(PROGRAM_LEN)).send(),
+      d.options.rpc.getMinimumBalanceForRentExemption(BigInt(feedLen)).send(),
+    ]);
+    const create = (newAccount: Address, seed: string, space: number, amount: bigint, programAddress: Address) =>
+      getCreateAccountWithSeedInstruction({ payer: admin, newAccount, base: admin.address, seed, amount, space, programAddress });
     return {
       instructions: [
-        create(buffer, BUFFER_SEED, bufferLen, loader),
+        create(buffer, BUFFER_SEED, bufferLen, bufferRent, loader),
         getInitializeBufferInstruction({ sourceAccount: buffer, bufferAuthority: admin.address }),
         getWriteInstruction({ bufferAccount: buffer, bufferAuthority: admin, offset: 0, bytes: elf }),
-        create(d.program, d.manifest.seed, PROGRAM_LEN, loader),
+        create(d.program, d.manifest.seed, PROGRAM_LEN, programRent, loader),
         getDeployWithMaxDataLenInstruction({
           payerAccount: admin,
           programDataAccount: programdata,
@@ -233,7 +244,7 @@ export class Deploy<F extends readonly FieldLike[]> {
           maxDataLen: elf.length,
         }),
         immutable(getSetAuthorityInstruction({ bufferOrProgramDataAccount: programdata, currentAuthority: admin })),
-        create(d.address, FEED_SEED, feedLen, d.program),
+        create(d.address, FEED_SEED, feedLen, feedRent, d.program),
       ],
       budget: d.feed.deployBudget(d.options.unitPrice),
     };
@@ -244,6 +255,6 @@ export class Deploy<F extends readonly FieldLike[]> {
     const d = this.doppler;
     const admin = expect(signers, d.admin);
     const { instructions, budget } = await this.instructions(signers);
-    return send(d.options.rpc, admin, budgeted(d.options.unitPrice, budget, instructions));
+    return send(d.options.rpc, admin, budget, instructions);
   }
 }

@@ -15,4 +15,8 @@ const { instruction, budget } = doppler.update(Date.now(), value).instruction();
 const { instructions } = await doppler.deploy().instructions();
 ```
 
+Every `send` builds a transaction v1 (SIMD-0385); the limits and priority fee are in the message
+config, not in compute-budget instructions. The validator and RPC nodes need Agave 4.2.2 or newer
+(surfpool 1.8.0 or newer locally).
+
 Peer dependency: `@solana/web3.js` 3.0.0 or newer. The full guide is in the repository README.

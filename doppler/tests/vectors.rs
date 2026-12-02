@@ -4,7 +4,6 @@ use doppler::{
     feed_address, generate, program_address, update_cu, update_data, Price, HEADER,
     PROGRAMDATA_HEADER,
 };
-use solana_rent::Rent;
 
 /// admnz5UvRa93HM5nTrxXmsJ1rw2tvXMBFGauvCgzQhE
 const ADMIN: [u8; 32] = [
@@ -12,6 +11,8 @@ const ADMIN: [u8; 32] = [
     0xc8, 0xb8, 0x49, 0xcc, 0x05, 0xaa, 0x94, 0x54, 0xd0, 0xa5, 0xdc, 0x76, 0xec, 0xcb, 0x51, 0xd1,
 ];
 const SEED: &str = "SOL/USD";
+/// The unit price the fee vectors below are priced at, in micro-lamports per compute unit.
+const UNIT_PRICE: u64 = 1_000;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -36,8 +37,10 @@ fn vectors_json_matches() {
         .collect();
     let elf = generate(&ADMIN, Price::SIZE);
     let program = program_address(&ADMIN, SEED).unwrap();
-    let loaded = 5 * 64 + 22 + 36 + (PROGRAMDATA_HEADER + elf.len()) + (HEADER + Price::SIZE);
-    let rent = Rent::default();
+    let loaded = 4 * 64 + 36 + (PROGRAMDATA_HEADER + elf.len()) + (HEADER + Price::SIZE);
+    let priority_fee =
+        (UNIT_PRICE as u128 * update_cu(Price::SIZE) as u128).div_ceil(1_000_000) as u64;
+    let lamports = 5_000 + priority_fee;
     let json = format!(
         r#"{{
   "admin": "admnz5UvRa93HM5nTrxXmsJ1rw2tvXMBFGauvCgzQhE",
@@ -47,19 +50,17 @@ fn vectors_json_matches() {
   "programs": [
 {}
   ],
-  "price": {{ "price": "17234000000", "conf": "5000000", "expo": -8, "sequence": 5, "data": "{}", "computeUnits": {}, "loadedBytes": {} }},
-  "deploy": {{ "bufferLamports": {}, "programLamports": {}, "feedLamports": {} }}
+  "price": {{ "price": "17234000000", "conf": "5000000", "expo": -8, "sequence": 5, "data": "{}", "computeUnits": {}, "loadedBytes": {}, "priorityFee": {}, "lamports": {} }}
 }}
 "#,
         bs58::encode(program).into_string(),
         bs58::encode(feed_address(&ADMIN, &program)).into_string(),
         programs.join(",\n"),
         hex(&update_data(5, doppler::bytemuck::bytes_of(&price))),
-        3 * 150 + update_cu(Price::SIZE),
+        update_cu(Price::SIZE),
         loaded,
-        rent.minimum_balance(37 + elf.len()),
-        rent.minimum_balance(36),
-        rent.minimum_balance(HEADER + Price::SIZE),
+        priority_fee,
+        lamports,
     );
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json");
     if std::env::var_os("UPDATE_VECTORS").is_some() {
