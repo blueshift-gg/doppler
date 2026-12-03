@@ -1,8 +1,8 @@
 // Doppler feeds: `HEADER` bytes of `sequence` (little-endian u64, strictly increasing), then a packed payload.
 
-import { HEADER, generate, updateCu } from './program.js';
+import { HEADER, elfLen, generate, updateCu } from './program.js';
 
-export { HEADER, generate, updateCu };
+export { HEADER, elfLen, generate, updateCu };
 
 export const FEED_SEED = 'feed';
 /** The buffer lives only inside the deploy transaction, so one seed serves every deploy. */
@@ -14,31 +14,22 @@ export const BUFFER_HEADER = 4 + 1 + 32;
 /** Loader-v3 program: tag, programdata address. */
 export const PROGRAM_LEN = 4 + 32;
 
-/** `DEFAULT_COMPUTE_UNITS` of the system and compute-budget builtins. */
-const BUILTIN_IX_CU = 150;
 /**
- * A deploy's own units: three `create_account`s, the loader's `create_account` CPI, and four loader-v3
- * instructions at 2_370 each. Measured at 10_230 with the price instruction on surfpool 1.5.0 for 328,
- * 336 and 360-byte programs; pinned by the live tests.
+ * A deploy's units: three `create_account`s and the loader's `create_account` CPI at 150 each
+ * (system builtin `DEFAULT_COMPUTE_UNITS`), plus four loader-v3 instructions at 2_370 each.
+ * Pinned by the live tests.
  */
-const DEPLOY_CU = 4 * BUILTIN_IX_CU + 4 * 2_370;
+const DEPLOY_CU = 4 * 150 + 4 * 2_370;
 /**
- * Builtin and sysvar data a deploy loads: the system program, 21 bytes on mainnet and 14 on devnet,
- * where a limit only needs to cover the larger; the loader; the rent and clock sysvars.
+ * Builtin and sysvar data a deploy loads: the system program (21 bytes on mainnet, 14 on devnet,
+ * where a limit only needs to cover the larger), the loader, and the rent and clock sysvars.
  */
 const DEPLOY_LOADED_DATA = 21 + 37 + 17 + 40;
-/** SIMD-0186. */
+/** SIMD-0186 per-account base metadata size. */
 const ACCOUNT_OVERHEAD = 64;
-const COMPUTE_BUDGET_PROGRAM_LEN = 'compute_budget_program'.length;
-/** `FeeStructure::default()`. */
-const LAMPORTS_PER_SIGNATURE = 5_000n;
-/** The header is a u64. */
-const MAX_SEQUENCE = (1n << 64n) - 1n;
-
-/** `Rent::default().minimum_balance`: `(ACCOUNT_STORAGE_OVERHEAD + bytes) * DEFAULT_LAMPORTS_PER_BYTE` (solana-rent). */
-export function rentExempt(bytes: number): bigint {
-  return BigInt(128 + bytes) * 6960n;
-}
+/** `ACCOUNT_STORAGE_OVERHEAD` (solana-rent). */
+const ACCOUNT_STORAGE_OVERHEAD = 128n;
+const MAX_U64 = (1n << 64n) - 1n;
 
 const TYPES = {
   u8: { size: 1, signed: false },
@@ -81,18 +72,25 @@ export type Payload<F extends readonly FieldLike[]> = { [K in F[number] as K['na
 export type Reading<T> = { sequence: bigint; value: T };
 
 /**
- * What an update needs. `computeUnits` and `loadedBytes` are the instruction's own: the program's units,
- * and its program, programdata and feed at SIMD-0186's 64 bytes plus data. The `requested` pair is what
- * `send` sets for a transaction holding only the update: three compute-budget builtins at 150 units, and
- * the payer and the compute-budget program. `lamports` is that transaction's fee at the unit price.
+ * Exact v1 transaction config for a standalone transaction, directly assignable to `@solana/kit`
+ * and `@solana/web3.js` `V1TransactionConfig`.
+ *
+ * `loadedAccountsDataSizeLimit` accounts for every loaded account at SIMD-0186's 64 bytes plus its
+ * data, including the admin fee payer. `priorityFeeLamports` is omitted when zero to save 8 wire
+ * bytes.
  */
-export type Budget = {
-  computeUnits: number;
-  loadedBytes: number;
-  requestedComputeUnits: number;
-  requestedLoadedBytes: number;
-  lamports: bigint;
+export type TransactionConfig = {
+  computeUnitLimit: number;
+  loadedAccountsDataSizeLimit: number;
+  priorityFeeLamports?: bigint;
 };
+
+function txConfig(computeUnitLimit: number, loadedAccountsDataSizeLimit: number, priorityFee: number | bigint = 0): TransactionConfig {
+  const priorityFeeLamports = toU64(priorityFee, 'priorityFee');
+  return priorityFeeLamports > 0n
+    ? { computeUnitLimit, loadedAccountsDataSizeLimit, priorityFeeLamports }
+    : { computeUnitLimit, loadedAccountsDataSizeLimit };
+}
 
 const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
@@ -135,17 +133,16 @@ function base58(bytes: Uint8Array): string {
 
 type Slot = { name: string; type: Ty; len: number; offset: number };
 
-/** `unitPrice` is micro-lamports per compute unit; the fee is `5000` per signature plus `ceil(unitPrice * units / 1e6)`. */
-function budget(computeUnits: number, loadedBytes: number, signatures: number, unitPrice: number | bigint): Budget {
-  const requestedComputeUnits = computeUnits + 3 * BUILTIN_IX_CU;
-  const priority = (BigInt(unitPrice) * BigInt(requestedComputeUnits) + 999_999n) / 1_000_000n;
-  return {
-    computeUnits,
-    loadedBytes,
-    requestedComputeUnits,
-    requestedLoadedBytes: loadedBytes + 2 * ACCOUNT_OVERHEAD + COMPUTE_BUDGET_PROGRAM_LEN,
-    lamports: BigInt(signatures) * LAMPORTS_PER_SIGNATURE + priority,
-  };
+/** Validate and convert a non-negative u64 (safe integer or bigint) to `bigint`. */
+export function toU64(value: number | bigint, what: string): bigint {
+  const n = typeof value === 'bigint' ? value : Number.isSafeInteger(value) ? BigInt(value) : -1n;
+  if (n < 0n || n > MAX_U64) throw new RangeError(`${what}: expected a non-negative u64, and a number must be a safe integer`);
+  return n;
+}
+
+/** Minimum rent-exempt balance for `space` bytes at `lamportsPerByte` (SIMD-0194 / SIMD-0437). */
+export function rentFor(space: number, lamportsPerByte: bigint): bigint {
+  return (ACCOUNT_STORAGE_OVERHEAD + BigInt(space)) * lamportsPerByte;
 }
 
 function layout(fields: unknown): { slots: Slot[]; size: number } {
@@ -232,21 +229,20 @@ export class Feed<F extends readonly FieldLike[] = readonly Field[]> {
     return generate(this.adminKey, this.size);
   }
 
-  /** One update: the program, its programdata and the feed; the admin signs. */
-  updateBudget(unitPrice: number | bigint): Budget {
-    const programdata = PROGRAMDATA_HEADER + this.elf().length;
-    return budget(updateCu(this.size), 3 * ACCOUNT_OVERHEAD + PROGRAM_LEN + programdata + HEADER + this.size, 1, unitPrice);
+  /** One v1 update: admin (payer), program, programdata, and feed. */
+  updateConfig(priorityFee: number | bigint = 0): TransactionConfig {
+    const programdata = PROGRAMDATA_HEADER + elfLen(this.size);
+    return txConfig(updateCu(this.size), 4 * ACCOUNT_OVERHEAD + PROGRAM_LEN + programdata + HEADER + this.size, priorityFee);
   }
 
-  /** One deploy: buffer, program, programdata, feed, the system and loader programs, two sysvars; the admin signs. */
-  deployBudget(unitPrice: number | bigint): Budget {
-    return budget(DEPLOY_CU, 8 * ACCOUNT_OVERHEAD + DEPLOY_LOADED_DATA, 1, unitPrice);
+  /** One v1 deploy: admin (payer), buffer, program, programdata, feed, system and loader programs, and two sysvars. */
+  deployConfig(priorityFee: number | bigint = 0): TransactionConfig {
+    return txConfig(DEPLOY_CU, 9 * ACCOUNT_OVERHEAD + DEPLOY_LOADED_DATA, priorityFee);
   }
 
   /** Update instruction data, which is also the feed account layout. */
   encode(sequence: number | bigint, value: Payload<F>): Uint8Array {
-    const u64 = typeof sequence === 'bigint' ? sequence : Number.isSafeInteger(sequence) ? BigInt(sequence) : -1n;
-    if (u64 < 0n || u64 > MAX_SEQUENCE) throw new RangeError('sequence: expected a non-negative u64, and a number must be a safe integer');
+    const u64 = toU64(sequence, 'sequence');
     const data = new Uint8Array(HEADER + this.size);
     const view = new DataView(data.buffer);
     view.setBigUint64(0, u64, true);

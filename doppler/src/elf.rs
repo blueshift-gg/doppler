@@ -51,11 +51,30 @@ fn widths(n: usize) -> impl Iterator<Item = usize> {
     core::iter::repeat_n(8, n >> 3).chain([4, 2, 1].into_iter().filter(move |w| n & w != 0))
 }
 
+/// Byte length of the sBPF v3 ELF emitted by [`generate`] for `payload_size`.
+///
+/// `ELF.len()` (120-byte ELF64 + `PT_LOAD` header) plus 8 bytes per instruction slot (`LDDW`
+/// takes 2 slots):
+/// - `2`: signer check (`ldxh` + `jne`)
+/// - `16`: admin key check (4 words × (`ldxdw` + 2-slot `lddw` + `jne`))
+/// - `4`: sequence check and error code (`ldxdw` + `ldxdw` + `jlt` + `mov`)
+/// - `4` for `sol_memcpy_` (`exit` + `mov` + `add` + `call`), or `1 + 2 * chunks` inline
+///   (`stxdw` sequence + one load/store pair per chunk)
+/// - `1`: final `exit`
+///
+/// Pinned by `tests/sweep.rs`.
+#[must_use]
+pub const fn elf_len(payload_size: usize) -> usize {
+    let c = chunks(payload_size);
+    let count = 2 + 16 + 4 + if c >= MEMCPY_THRESHOLD { 4 } else { 1 + 2 * c } + 1;
+    ELF.len() + 8 * count
+}
+
 pub fn generate(admin: &[u8; 32], payload_size: usize) -> Vec<u8> {
     assert!(payload_size > 0, "a payload needs at least one byte");
     let size = HEADER + payload_size;
     let memcpy = chunks(payload_size) >= MEMCPY_THRESHOLD;
-    let mut p = Vec::with_capacity(ELF.len() + 8 * (2 + 16 + 5 + 2 * MEMCPY_THRESHOLD));
+    let mut p = Vec::with_capacity(elf_len(payload_size));
     p.extend_from_slice(&ELF);
 
     p.extend(insn(LDXH, 3, 1, ADMIN_FLAGS, 0));
@@ -97,6 +116,7 @@ pub fn generate(admin: &[u8; 32], payload_size: usize) -> Vec<u8> {
     let code = ((p.len() - ELF.len()) as u32).to_le_bytes();
     p[P_FILESZ..P_FILESZ + 4].copy_from_slice(&code);
     p[P_MEMSZ..P_MEMSZ + 4].copy_from_slice(&code);
+    debug_assert_eq!(p.len(), elf_len(payload_size));
     p
 }
 

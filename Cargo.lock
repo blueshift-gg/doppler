@@ -1533,7 +1533,6 @@ dependencies = [
  "solana-account",
  "solana-instruction 3.5.1",
  "solana-pubkey 4.4.0",
- "solana-rent",
  "solana-sdk-ids",
 ]
 
@@ -1568,7 +1567,6 @@ version = "0.1.0"
 dependencies = [
  "doppler",
  "solana-client",
- "solana-compute-budget-interface",
  "solana-instruction 3.5.1",
  "solana-keypair",
  "solana-loader-v3-interface 9.0.0",

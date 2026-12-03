@@ -1,6 +1,6 @@
 //! Every payload size from 1 to 64 through Mollusk, pinned to `update_cu`.
 
-use doppler::{generate, update_cu, update_data, HEADER};
+use doppler::{elf_len, generate, update_cu, update_data, HEADER};
 use mollusk_svm::{
     result::{InstructionResult, ProgramResult},
     Mollusk,
@@ -24,12 +24,10 @@ impl Rig {
             Pubkey::new_unique(),
             Pubkey::new_unique(),
         );
+        let elf = generate(admin.as_array(), payload_size);
+        assert_eq!(elf.len(), elf_len(payload_size), "size {payload_size}");
         let mut mollusk = Mollusk::default();
-        mollusk.add_program_with_loader_and_elf(
-            &program,
-            &bpf_loader_upgradeable::id(),
-            &generate(admin.as_array(), payload_size),
-        );
+        mollusk.add_program_with_loader_and_elf(&program, &bpf_loader_upgradeable::id(), &elf);
         Self {
             mollusk,
             program,

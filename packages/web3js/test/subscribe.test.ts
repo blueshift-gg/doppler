@@ -54,7 +54,7 @@ function watchedSignal() {
   return { controller, listeners };
 }
 
-const load = (rpc: Connection) => DopplerClient.load({ admin: vectors.admin, seed: vectors.seed, fields }, { rpc, unitPrice: 1 });
+const load = (rpc: Connection) => DopplerClient.load({ admin: vectors.admin, seed: vectors.seed, fields }, { rpc });
 const sequence = BigInt(vectors.price.sequence);
 /** The payload the vectors' price bytes carry, so a wrongly decoded reading fails here. */
 const payload = { price: BigInt(vectors.price.price), conf: BigInt(vectors.price.conf), expo: vectors.price.expo };

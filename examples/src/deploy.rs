@@ -41,11 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         SendOptions {
             rpc: &rpc,
-            unit_price: 1_000,
+            priority_fee: 1_000,
         },
     )?;
 
-    let signature = doppler.deploy().send(&[&admin])?;
+    let signature = doppler.deploy().send(&admin)?;
     std::fs::write("target/doppler.json", doppler.manifest.to_string())?;
     println!(
         "program {} feed {} in {signature}",
