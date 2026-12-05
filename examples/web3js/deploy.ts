@@ -18,10 +18,10 @@ const doppler = await DopplerClient.load(
       { name: 'expo', type: 'i32' },
     ],
   },
-  { rpc, unitPrice: 1_000 },
+  { rpc, priorityFee: 1_000 },
 );
 
-const signature = await doppler.deploy().send([admin]);
+const signature = await doppler.deploy().send(admin);
 mkdirSync('target', { recursive: true });
 writeFileSync('target/doppler.json', JSON.stringify(doppler.manifest, null, 2));
 console.log(`program ${doppler.program} feed ${doppler.address} in ${signature}`);

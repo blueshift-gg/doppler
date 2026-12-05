@@ -13,6 +13,24 @@ export function updateCu(payloadSize: number): number {
   return 21 + Math.max(10, Math.floor((HEADER + payloadSize) / 250));
 }
 
+/**
+ * Byte length of the sBPF v3 ELF emitted by `generate` for `payloadSize`.
+ *
+ * `ELF.length` (120-byte ELF64 + `PT_LOAD` header) plus 8 bytes per instruction slot (`LDDW`
+ * takes 2 slots):
+ * - `2`: signer check (`ldxh` + `jne`)
+ * - `16`: admin key check (4 words × (`ldxdw` + 2-slot `lddw` + `jne`))
+ * - `4`: sequence check and error code (`ldxdw` + `ldxdw` + `jlt` + `mov`)
+ * - `4` for `sol_memcpy_` (`exit` + `mov` + `add` + `call`), or `1 + 2 * chunks` inline
+ *   (`stxdw` sequence + one load/store pair per chunk)
+ * - `1`: final `exit`
+ */
+export function elfLen(payloadSize: number): number {
+  const c = chunks(payloadSize);
+  const count = 2 + 16 + 4 + (c >= MEMCPY_THRESHOLD ? 4 : 1 + 2 * c) + 1;
+  return ELF.length + 8 * count;
+}
+
 const LDXB = 0x71, LDXH = 0x69, LDXW = 0x61, LDXDW = 0x79;
 const STXB = 0x73, STXH = 0x6b, STXW = 0x63, STXDW = 0x7b;
 const LDDW = 0x18, ADD64_IMM = 0x07, MOV64_IMM = 0xb7;
@@ -47,8 +65,7 @@ export function generate(admin: Uint8Array, payloadSize: number): Uint8Array {
   if (!Number.isInteger(payloadSize) || payloadSize < 1) throw new RangeError('a payload needs at least one byte');
   const size = HEADER + payloadSize;
   const memcpy = chunks(payloadSize) >= MEMCPY_THRESHOLD;
-  const count = 2 + 16 + 4 + (memcpy ? 4 : 1 + 2 * chunks(payloadSize)) + 1;
-  const p = new Uint8Array(ELF.length + 8 * count);
+  const p = new Uint8Array(elfLen(payloadSize));
   const view = new DataView(p.buffer);
   p.set(ELF);
   let at = ELF.length;

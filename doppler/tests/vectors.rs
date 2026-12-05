@@ -4,7 +4,6 @@ use doppler::{
     feed_address, generate, program_address, update_cu, update_data, Price, HEADER,
     PROGRAMDATA_HEADER,
 };
-use solana_rent::Rent;
 
 /// admnz5UvRa93HM5nTrxXmsJ1rw2tvXMBFGauvCgzQhE
 const ADMIN: [u8; 32] = [
@@ -36,8 +35,7 @@ fn vectors_json_matches() {
         .collect();
     let elf = generate(&ADMIN, Price::SIZE);
     let program = program_address(&ADMIN, SEED).unwrap();
-    let loaded = 5 * 64 + 22 + 36 + (PROGRAMDATA_HEADER + elf.len()) + (HEADER + Price::SIZE);
-    let rent = Rent::default();
+    let loaded = 4 * 64 + 36 + (PROGRAMDATA_HEADER + elf.len()) + (HEADER + Price::SIZE);
     let json = format!(
         r#"{{
   "admin": "admnz5UvRa93HM5nTrxXmsJ1rw2tvXMBFGauvCgzQhE",
@@ -47,19 +45,15 @@ fn vectors_json_matches() {
   "programs": [
 {}
   ],
-  "price": {{ "price": "17234000000", "conf": "5000000", "expo": -8, "sequence": 5, "data": "{}", "computeUnits": {}, "loadedBytes": {} }},
-  "deploy": {{ "bufferLamports": {}, "programLamports": {}, "feedLamports": {} }}
+  "price": {{ "price": "17234000000", "conf": "5000000", "expo": -8, "sequence": 5, "data": "{}", "computeUnits": {}, "loadedBytes": {} }}
 }}
 "#,
         bs58::encode(program).into_string(),
         bs58::encode(feed_address(&ADMIN, &program)).into_string(),
         programs.join(",\n"),
         hex(&update_data(5, doppler::bytemuck::bytes_of(&price))),
-        3 * 150 + update_cu(Price::SIZE),
+        update_cu(Price::SIZE),
         loaded,
-        rent.minimum_balance(37 + elf.len()),
-        rent.minimum_balance(36),
-        rent.minimum_balance(HEADER + Price::SIZE),
     );
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json");
     if std::env::var_os("UPDATE_VECTORS").is_some() {
