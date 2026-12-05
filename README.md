@@ -40,12 +40,12 @@ doppler = { version = "0.1.0", default-features = false }
 In TypeScript, one package per client library:
 
 ```bash
-bun add @blueshift-gg/doppler-kit @solana/kit @solana-program/loader-v3 @solana-program/system @solana-program/compute-budget
+bun add @blueshift-gg/doppler-kit @solana/kit @solana-program/loader-v3 @solana-program/system
 bun add @blueshift-gg/doppler-web3js @solana/web3.js@^3.1.0
 ```
 
 Each compiles the core in, with no dependency of its own: the manifest, the payload codec, the
-budget and the program generator are `doppler.feed`, usable in a browser or a worker.
+v1 config and the program generator are `doppler.feed`, usable in a browser or a worker.
 
 ## Manifest
 
@@ -98,33 +98,33 @@ use solana_client::rpc_client::RpcClient;
 
 let rpc = RpcClient::new("https://api.mainnet-beta.solana.com");
 let manifest = std::fs::read_to_string("doppler.json")?.parse()?;
-let doppler = DopplerClient::<Price>::load(manifest, SendOptions { rpc: &rpc, unit_price: 1_000 })?;
+let doppler = DopplerClient::<Price>::load(manifest, SendOptions { rpc: &rpc, priority_fee: 1_000 })?;
 ```
 
 `load` checks that `Price` is the size the manifest's fields describe, so a mismatched payload
-type is an error here and not a corrupted account later. `unit_price` is the priority fee in
-micro-lamports per compute unit, used by every `send`; `doppler.options` is public, so a publisher
-can follow the fee market.
+type is an error here and not a corrupted account later. `priority_fee` is the total v1 priority
+fee in lamports (defaults to zero via `SendOptions::new(&rpc)`), used by every `send`; override
+per call with `.with_priority_fee(...)` or update `doppler.options.priority_fee`.
 
 ### 2. Deploy
 
 ```rust
-doppler.deploy().send(&[&admin])?;
+doppler.deploy().send(&admin)?;
 ```
 
-One transaction writes the program, makes it immutable, and creates the feed account. The admin is
-the only signer and pays; `doppler.program()` is the address.
+One v1 transaction writes the program, makes it immutable, and creates the feed account. The admin
+is the only signer and pays; `doppler.program()` is the address.
 
 ### 3. Update
 
 ```rust
 doppler.update(now_ms(), &Price { price: 17_234_000_000, conf: 5_000_000, expo: -8 })
-    .send(&[&admin])?;
+    .send(&admin)?;
 ```
 
-`update` takes the sequence, unix milliseconds by convention, sets the exact compute budget for the
-transaction, signs with the admin, sends, and returns once confirmed. Signers are passed the way
-`Transaction::new_signed_with_payer` takes them, so a wallet or HSM works as well as a keypair.
+`update` takes the sequence, unix milliseconds by convention, compiles a v1 transaction with the
+exact `TransactionConfig`, signs with the admin, sends, and returns once confirmed. Any `Signer`
+works, so a wallet or HSM works as well as a keypair.
 
 ### 4. Read
 
@@ -146,23 +146,23 @@ own time in the payload, or offers no freshness.
 
 ### 5. Your Own Transaction
 
-Both operations hand you their raw instructions and a `Budget`:
+Both operations hand you their raw instructions and a ready-to-use v1 `TransactionConfig`:
 
 ```rust
 let update = doppler.update(now_ms(), &price).instruction();
 update.instruction;                 // the admin signs
-update.budget;                      // Budget { compute_units: 25, loaded_bytes: 661, requested_compute_units: 475, requested_loaded_bytes: 811, lamports }
+update.config;                      // compute_unit_limit: Some(25), loaded_accounts_data_size_limit: Some(725), priority_fee: Some(1_000)
 
-let deploy = doppler.deploy().instructions();
+let deploy = doppler.deploy().instructions()?;              // fetches live rent from RPC
+// or offline / infallible with an explicit Rent:
+let deploy = doppler.deploy().with_rent(rent).instructions();
 deploy.instructions;                // create and fill the buffer, create the program, deploy it immutable, create the feed
-deploy.budget;                      // Budget { compute_units: 10_080, loaded_bytes: 627, requested_compute_units: 10_530, requested_loaded_bytes: 777, lamports }
+deploy.config;                      // compute_unit_limit: Some(10_080), loaded_accounts_data_size_limit: Some(691), priority_fee: Some(1_000)
 ```
 
-`compute_units` and `loaded_bytes` are the instructions' own: what they add to any transaction, per
-SIMD-0186 every account at 64 bytes plus its data. The `requested_` pair is what `send` sets for a
-transaction holding only them: three compute-budget builtins at 150 units, and two more accounts,
-the payer and the compute-budget program. `lamports` is that transaction's fee at `unit_price`:
-5,000 per signature plus `ceil(unit_price × requested_compute_units / 1e6)`.
+`config` passes straight into `v1::Message::try_compile_with_config`: `loaded_accounts_data_size_limit`
+accounts for every loaded account in the standalone transaction at SIMD-0186's 64 bytes plus its
+data (including the admin fee payer), and `priority_fee` is omitted when zero to save 8 wire bytes.
 
 ### TypeScript
 
@@ -179,55 +179,56 @@ const doppler = await DopplerClient.load(
     seed: 'SOL/USD',
     fields: [{ name: 'price', type: 'i64' }, { name: 'conf', type: 'u64' }, { name: 'expo', type: 'i32' }],
   },
-  { rpc, unitPrice: 1_000 },
+  { rpc, priorityFee: 1_000 },
 );
 
-await doppler.deploy().send([admin]);                          // once
-await doppler.update(Date.now(), { price: 17_234_000_000n, conf: 5_000_000n, expo: -8 }).send([admin]);
+await doppler.deploy().send(admin);                            // once
+await doppler.update(Date.now(), { price: 17_234_000_000n, conf: 5_000_000n, expo: -8 }).send(admin);
 
 const { sequence, value } = await doppler.read();
 for await (const reading of doppler.subscribe(createSolanaRpcSubscriptions('wss://...'), { signal })) {
   console.log(reading.value.price, reading.sequence);
 }
 
-const { instruction, budget } = doppler.update(Date.now(), value).instruction();
-const { instructions, budget: deployBudget } = await doppler.deploy().instructions([admin]);
+const { instruction, config } = doppler.update(Date.now(), value).instruction();
+const { instructions, config: deployConfig } = await doppler.deploy().instructions(admin);
+// or skip rent RPC calls with an explicit lamportsPerByte rate:
+const offline = await doppler.deploy().withRent(2_575).instructions(admin);
 ```
 
 `load` validates the manifest and derives `program` and `address`. Written inline, the manifest types
 the value: `{ price: bigint; conf: bigint; expo: number }`, arrays for `len > 1`. A `doppler.json`
-import is validated the same way and typed loosely. Signers are `TransactionSigner`s, so a wallet
-works like a keypair; `send` resolves once the transaction is confirmed. `doppler.options` is
-public, so a publisher can follow the fee market.
+import is validated the same way and typed loosely. The admin is a `TransactionSigner`, so a wallet
+works like a keypair; `send` builds a v1 transaction and resolves once confirmed. `priorityFee`
+defaults to `0`; override per call with `.withPriorityFee(...)` or update `doppler.options.priorityFee`.
 
 `@blueshift-gg/doppler-web3js` is identical over `Connection`, `Keypair` and `PublicKey`:
-`DopplerClient.load(manifest, { rpc: connection, unitPrice })`, `deploy().instructions()` needs no
+`DopplerClient.load(manifest, { rpc: connection, priorityFee })`, `deploy().instructions()` needs no
 signer, and `subscribe({ signal })` uses the connection.
 
 ## Performance Optimization Tips
 
-### 1. Compute Budget Configuration
+### 1. V1 Transaction Configuration
 
-- **Exact CU Request**: `send` requests exactly what the transaction consumes
-- **Three budget instructions**: price and limit are the usual two; the loaded-accounts-data-size limit costs 150 units and cuts the transaction's scheduling cost for loaded data from 16,384 (the 64 MiB default, 2,048 pages at 8) to 8
-- **Priority Fees**: `doppler.options.unit_price` is the one knob; pick it from network congestion
-- **Account Data Size**: the loaded-accounts-data-size limit is computed from the program and the feed, per SIMD-0186
+- **Exact CU Request**: `send` sets `compute_unit_limit` in the v1 message header with zero compute-budget instructions — a `u64` update transaction consumes 21 CUs total instead of 471
+- **Loaded Account Data Size Limit**: set directly in the v1 `TransactionConfig` from the program, programdata, feed, and payer per SIMD-0186 — cutting loaded-data scheduling cost from 16,384 (the 64 MiB default) to 8 with zero instruction overhead
+- **Priority Fees**: `doppler.options.priority_fee` (total lamports) is the one knob; omitted from the wire message when zero to save 8 bytes
 
 ### 2. Batching Updates
 
-Each program is one feed. To update several feeds in one transaction, collect their
-`.instruction()`s and set one budget: the sum of their `budget.compute_units` plus 150 per
-compute-budget instruction, and the sum of their `budget.loaded_bytes` plus 64 for the payer and
-86 for the compute-budget program.
+Each program is one feed. To update several feeds in one v1 transaction, collect their
+`.instruction()`s and combine their `config`s into one `TransactionConfig`: the sum of their
+`compute_unit_limit`s, and the sum of their `loaded_accounts_data_size_limit`s (or subtract
+`64 * (n - 1)` when all `n` feeds share the same admin fee payer).
 
 ### 3. Network Optimization
 
 ```rust
-// Use getRecentPrioritizationFees to determine your fee
+// Use getRecentPrioritizationFees to determine your total v1 priority fee in lamports
 let recent_fees = rpc.get_recent_prioritization_fees(&[doppler.address()])?;
-doppler.options.unit_price = choose_fee(recent_fees);
+let fee = choose_fee(recent_fees);
 
-doppler.update(now_ms(), &price).send(&[&admin])?;
+doppler.update(now_ms(), &price).with_priority_fee(fee).send(&admin)?;
 ```
 
 ## Testing
@@ -252,9 +253,9 @@ cargo test
 to 64: exact bytes copied, stale and unsigned updates rejected, and the metered compute units equal
 to `doppler::update_cu`. No Solana toolchain is needed for it.
 
-`doppler/tests/vectors.rs` writes `doppler/tests/vectors.json`: programs for seven payload sizes,
-the feed address, the wire bytes and budget of a `Price` update, and the rent of a deploy. The
-TypeScript packages reproduce every byte of it:
+`doppler/tests/vectors.rs` writes `doppler/tests/vectors.json`: programs for nine payload sizes,
+the feed address, and the wire bytes and budget of a `Price` update. The TypeScript packages
+reproduce every byte of it:
 
 ```bash
 bun install && bun run build && bun run test
@@ -271,12 +272,13 @@ RPC_URL=http://localhost:8899 bun examples/kit/update.ts
 DOPPLER_RPC=http://localhost:8899 DOPPLER_WS=ws://localhost:8900 bun test   # deploy, update, read, subscribe
 ```
 
-The program is sBPF v3 under the gate mainnet activated, which Agave carries from 4.0 on; surfpool
-1.5.0 is the first release built on it, and anything older reports the program as not deployed.
+The clients emit Transaction V1 (SIMD-0385) and the program is sBPF v3, which mainnet, devnet,
+and testnet run; locally you need Agave 4.2 or newer (or surfpool 1.5.0 or newer).
 
-example of a deploy transaction:
+example of a v1 deploy transaction:
 
 ```
+  Transaction Config: compute_unit_limit=10080, loaded_accounts_data_size_limit=691, priority_fee=1000
   Instruction 0   11111111111111111111111111111111             create buffer
   Instruction 1   BPFLoaderUpgradeab1e11111111111111111111111  initialize buffer
   Instruction 2   BPFLoaderUpgradeab1e11111111111111111111111  write 360 bytes
@@ -285,45 +287,43 @@ example of a deploy transaction:
   Instruction 5   BPFLoaderUpgradeab1e11111111111111111111111  set upgrade authority: none
   Instruction 6   11111111111111111111111111111111             create feed account
   Status: Ok
+  Compute Units Consumed: 10080
 ```
 
-example of an update transaction:
+example of a v1 update transaction:
 
 ```
-  Instruction 0   ComputeBudget111111111111111111111111111111  set_compute_unit_price
-  Instruction 1   ComputeBudget111111111111111111111111111111  set_loaded_accounts_data_size_limit 811
-  Instruction 2   ComputeBudget111111111111111111111111111111  set_compute_unit_limit 475
-  Instruction 3   <your program>
+  Transaction Config: compute_unit_limit=25, loaded_accounts_data_size_limit=725, priority_fee=1000
+  Instruction 0   <your program>
   Status: Ok
-  Compute Units Consumed: 475
+  Compute Units Consumed: 25
     Program <your program> consumed 25 of 25 compute units
 ```
 
-> A `u64` feed is `471 CU` + a `767` byte loaded-accounts-data-size limit; the `Price` feed above
-> is `475` and `811`. Both landed at exactly those numbers on surfpool 1.5.0 and on an Agave 4.2.2
-> validator.
+> A `u64` feed is `21 CU` + a `681` byte loaded-accounts-data-size limit; the `Price` feed above
+> is `25 CU` and `725` bytes.
 
 ### Expected Priority Score
 
-based on the [Anza's blog post](https://www.anza.xyz/blog/cu-optimization-with-setloadedaccountsdatasizelimit)
+based on [Anza's blog post](https://www.anza.xyz/blog/cu-optimization-with-setloadedaccountsdatasizelimit)
 
-let's assume we are going to update a single `u64` feed:
+let's assume we are going to update a single `u64` feed in a v1 transaction:
 
 - 1 signature
 - 0 write locks
-- Requested compute-budget-limit of 471 CUs (21 for the update, 150 per compute-budget instruction)
-- Paying priority fee: 1.00 lamports per CU
+- Requested `compute_unit_limit` of 21 CUs
+- Paying priority fee: 1,000 lamports total
 
-| Metric                         | Without Instruction              | With 767 byte Limit             |
-| ------------------------------ | -------------------------------- | ------------------------------- |
-| Loaded Account Data Size Limit | 64M                              | 767 bytes                       |
-| Data Size Cost Calculation     | 64M x (8/32K)                    | 767 bytes x (8/32K)             |
-| Data Size Cost (CUs)           | 16,000                           | 0.187                           |
-| Reward to Leader Calculation   | (1 x 5000 + 1 x 471)/2           | (1 x 5000 + 1 x 471)/2          |
-| Reward to Leader (lamports)    | 2,735.5                          | 2,735.5                         |
-| Transaction Cost Formula       | 1 x 720 + 0 x 300 + 471 + 16,000 | 1 x 720 + 0 x 300 + 471 + 0.187 |
-| Transaction Cost (CUs)         | 17,191                           | 1,191.187                       |
-| Priority Score                 | 0.159                            | 2.297                           |
+| Metric                         | At 64 MiB Limit                   | With 681 byte Limit              |
+| ------------------------------ | --------------------------------- | -------------------------------- |
+| Loaded Account Data Size Limit | 64 MiB                            | 681 bytes                        |
+| Data Size Cost Calculation     | ceil(64 MiB / 32 KiB) x 8         | ceil(681 / 32,768) x 8           |
+| Data Size Cost (CUs)           | 16,384                            | 8                                |
+| Reward to Leader Calculation   | (1 x 5000)/2 + 1000               | (1 x 5000)/2 + 1000              |
+| Reward to Leader (lamports)    | 3,500                             | 3,500                            |
+| Transaction Cost Formula       | 1 x 720 + 0 x 300 + 21 + 16,384   | 1 x 720 + 0 x 300 + 21 + 8       |
+| Transaction Cost (CUs)         | 17,125                            | 749                              |
+| Priority Score                 | 0.204                             | 4.673                            |
 
 ## Building
 
@@ -437,7 +437,7 @@ A: `deploy` creates it in the same transaction as the program, with `create_acco
 A: Limited only by Solana's throughput. With 21 CUs, you can update as fast as you land. The sequence is any strictly increasing u64; the examples pass unix milliseconds, so many updates per second stay ordered, and a publisher that needs more picks microseconds or a counter.
 
 **Q: Which Solana version do I need?**
-A: The program is sBPF v3. Mainnet, devnet and testnet run it; locally you need Agave 4.0 or newer, which is surfpool 1.5.0 or newer.
+A: The program is sBPF v3 and the SDKs emit Transaction V1 (SIMD-0385). Mainnet, devnet and testnet run both; locally you need Agave 4.2 or newer (or surfpool 1.5.0 or newer).
 
 ## Support
 

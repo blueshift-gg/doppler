@@ -38,7 +38,7 @@ function notifications() {
   return { rpcSubscriptions, rpc };
 }
 
-const load = () => DopplerClient.load({ admin: vectors.admin, seed: vectors.seed, fields }, { rpc: {} as never, unitPrice: 1 });
+const load = () => DopplerClient.load({ admin: vectors.admin, seed: vectors.seed, fields }, { rpc: {} as never });
 const sequence = BigInt(vectors.price.sequence);
 /** The payload the vectors' price bytes carry, so a wrongly decoded reading fails here. */
 const payload = { price: BigInt(vectors.price.price), conf: BigInt(vectors.price.conf), expo: vectors.price.expo };

@@ -1,34 +1,32 @@
 // @solana/web3.js 3 client for Doppler feeds: `load` a manifest, `deploy` once, then `update`, `read`, `subscribe`.
 
-import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, rentExempt } from '../../core/index.js';
-import type { Budget, Field, FieldLike, Manifest, Payload, Reading } from '../../core/index.js';
+import { BUFFER_HEADER, BUFFER_SEED, FEED_SEED, Feed, HEADER, PROGRAM_LEN, priorityFee, rentFor, rentRate } from '../../core/index.js';
+import type { Field, FieldLike, Manifest, Payload, Reading, TransactionConfig } from '../../core/index.js';
 import {
-  ComputeBudgetProgram,
   Connection,
   LoaderV3Program,
   PublicKey,
   SystemProgram,
-  Transaction,
   TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
 } from '@solana/web3.js';
-import type { Signer, TransactionSignature } from '@solana/web3.js';
+import type { Signer, TransactionSignature, V1TransactionConfig } from '@solana/web3.js';
 
-export type { Budget, Feed, Field, FieldLike, Manifest, Payload, Reading, Ty } from '../../core/index.js';
+export type { Feed, Field, FieldLike, Manifest, Payload, Reading, TransactionConfig, Ty } from '../../core/index.js';
 
-/** `unitPrice` is the priority fee in micro-lamports per compute unit. */
-export type SendOptions = { rpc: Connection; unitPrice: number | bigint };
-/** The raw update instruction, which the admin signs, and its budget. */
-export type UpdateInstruction = { instruction: TransactionInstruction; budget: Budget };
+/** `priorityFee` is the total v1 priority fee in lamports (default `0`). */
+export type SendOptions = { rpc: Connection; priorityFee?: number | bigint };
+/** The raw update instruction, which the admin signs, and its v1 transaction config. */
+export type UpdateInstruction = { instruction: TransactionInstruction; config: TransactionConfig };
 /**
- * The raw deploy instructions and their budget: create and fill the buffer, create the program, deploy it
- * immutable, create the feed. The admin pays and is the only signer.
+ * The raw deploy instructions and their v1 transaction config: create and fill the buffer, create
+ * the program, deploy it immutable, create the feed. The admin pays and is the only signer.
  */
-export type DeployInstructions = { instructions: TransactionInstruction[]; budget: Budget };
+export type DeployInstructions = { instructions: TransactionInstruction[]; config: TransactionConfig };
 
-function expect(signers: readonly Signer[], key: PublicKey): Signer {
-  const signer = signers.find((s) => s.address === key.toString());
-  if (!signer) throw new Error(`${key} must sign`);
-  return signer;
+function expectAdmin(signer: Signer, admin: PublicKey): void {
+  if (signer.address !== admin.toString()) throw new Error(`expected admin ${admin}, got ${signer.address}`);
 }
 
 /** The loader takes any third account as the new authority; the generated client fills the omitted one with its own address. */
@@ -37,23 +35,21 @@ function immutable(setAuthority: TransactionInstruction): TransactionInstruction
   return setAuthority;
 }
 
-/** The compute budget `send` sets, then the instructions. */
-function budgeted(unitPrice: number | bigint, budget: Budget, instructions: TransactionInstruction[]): TransactionInstruction[] {
-  return [
-    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: unitPrice }),
-    ComputeBudgetProgram.setLoadedAccountsDataSizeLimit({ accountDataSizeLimit: budget.requestedLoadedBytes }),
-    ComputeBudgetProgram.setComputeUnitLimit({ units: budget.requestedComputeUnits }),
-    ...instructions,
-  ];
-}
-
-async function send(rpc: Connection, signers: readonly Signer[], feePayer: PublicKey, instructions: TransactionInstruction[]): Promise<TransactionSignature> {
+async function send(
+  rpc: Connection,
+  payer: Signer,
+  instructions: TransactionInstruction[],
+  config: V1TransactionConfig,
+): Promise<TransactionSignature> {
   const lifetime = await rpc.getLatestBlockhash();
-  const transaction = new Transaction({ feePayer, ...lifetime }).add(...instructions);
-  const message = transaction.compileMessage();
-  const required = message.accountKeys.slice(0, message.header.numRequiredSignatures);
-  await transaction.sign(...required.map((key) => expect(signers, key)));
-  const signature = await rpc.sendRawTransaction(await transaction.serialize());
+  const message = new TransactionMessage({
+    payerKey: new PublicKey(payer.address),
+    recentBlockhash: lifetime.blockhash,
+    instructions,
+  }).compileToV1Message(config);
+  const transaction = new VersionedTransaction(message);
+  await transaction.sign([payer], { lastValidBlockHeight: lifetime.lastValidBlockHeight });
+  const signature = await rpc.sendRawTransaction(transaction.serialize());
   const { value } = await rpc.confirmTransaction({ signature, ...lifetime });
   if (value.err) throw new Error(`transaction ${signature} failed: ${JSON.stringify(value.err)}`);
   return signature;
@@ -77,6 +73,7 @@ export class DopplerClient<F extends readonly FieldLike[] = readonly Field[]> {
   }
 
   static async load<const F extends readonly FieldLike[]>(manifest: Manifest<F>, options: SendOptions): Promise<DopplerClient<F>> {
+    priorityFee(options.priorityFee);
     return new DopplerClient(await Feed.load(manifest), options);
   }
 
@@ -124,15 +121,25 @@ export class DopplerClient<F extends readonly FieldLike[] = readonly Field[]> {
 }
 
 export class Update<F extends readonly FieldLike[]> {
+  private priorityFeeOverride: bigint | undefined;
+
   constructor(
     private readonly doppler: DopplerClient<F>,
     readonly sequence: number | bigint,
     readonly value: Payload<F>,
   ) {}
 
-  /** The raw instruction and its budget, for your own transaction. */
+  /** Override the total v1 priority fee in lamports for this update. */
+  withPriorityFee(fee: number | bigint): Update<F> {
+    const next = new Update(this.doppler, this.sequence, this.value);
+    next.priorityFeeOverride = priorityFee(fee);
+    return next;
+  }
+
+  /** The raw instruction and its v1 transaction config, for your own transaction. */
   instruction(): UpdateInstruction {
     const d = this.doppler;
+    const fee = this.priorityFeeOverride ?? d.options.priorityFee;
     return {
       instruction: new TransactionInstruction({
         programId: d.program,
@@ -142,42 +149,71 @@ export class Update<F extends readonly FieldLike[]> {
         ],
         data: d.feed.encode(this.sequence, this.value),
       }),
-      budget: d.feed.updateBudget(d.options.unitPrice),
+      config: d.feed.updateConfig(fee),
     };
   }
 
-  /** Exact budget, signed by the admin, who pays, confirmed. */
-  async send(signers: readonly Signer[]): Promise<TransactionSignature> {
+  /** Exact v1 limits, signed by the admin, who pays, confirmed. */
+  async send(admin: Signer): Promise<TransactionSignature> {
     const d = this.doppler;
-    expect(signers, d.admin);
-    const { instruction, budget } = this.instruction();
-    return send(d.options.rpc, signers, d.admin, budgeted(d.options.unitPrice, budget, [instruction]));
+    expectAdmin(admin, d.admin);
+    const { instruction, config } = this.instruction();
+    return send(d.options.rpc, admin, [instruction], config);
   }
 }
 
 export class Deploy<F extends readonly FieldLike[]> {
+  private lamportsPerByte: bigint | undefined;
+  private priorityFeeOverride: bigint | undefined;
+
   constructor(private readonly doppler: DopplerClient<F>) {}
 
+  /** Use an explicit `lamportsPerByte` rent rate (SIMD-0194 / SIMD-0437) instead of querying RPC. */
+  withRent(lamportsPerByte: number | bigint): Deploy<F> {
+    const next = new Deploy(this.doppler);
+    next.lamportsPerByte = rentRate(lamportsPerByte);
+    next.priorityFeeOverride = this.priorityFeeOverride;
+    return next;
+  }
+
+  /** Override the total v1 priority fee in lamports for this deploy. */
+  withPriorityFee(fee: number | bigint): Deploy<F> {
+    const next = new Deploy(this.doppler);
+    next.lamportsPerByte = this.lamportsPerByte;
+    next.priorityFeeOverride = priorityFee(fee);
+    return next;
+  }
+
   /**
-   * The raw instructions and their budget, for your own transaction. The program and the buffer are seeded
-   * accounts of the admin, so nothing but the admin signs.
+   * The raw instructions and their v1 transaction config, for your own transaction. The program
+   * and the buffer are seeded accounts of the admin, so nothing but the admin signs.
    */
   async instructions(): Promise<DeployInstructions> {
     const d = this.doppler;
+    const fee = this.priorityFeeOverride ?? d.options.priorityFee;
     const elf = d.feed.elf();
     const loader = LoaderV3Program.programId;
     const buffer = await PublicKey.createWithSeed(d.admin, BUFFER_SEED, loader);
     const [programdata] = await PublicKey.findProgramAddress([d.program.toBytes()], loader);
     const bufferLen = BUFFER_HEADER + elf.length;
     const feedLen = HEADER + d.feed.size;
-    const create = (newAccountPubkey: PublicKey, seed: string, space: number, programId: PublicKey) =>
-      SystemProgram.createAccountWithSeed({ fromPubkey: d.admin, newAccountPubkey, basePubkey: d.admin, seed, lamports: rentExempt(space), space, programId });
+    const rent = (space: number): Promise<bigint> | bigint =>
+      this.lamportsPerByte !== undefined
+        ? rentFor(space, this.lamportsPerByte)
+        : d.options.rpc.getMinimumBalanceForRentExemption(space);
+    const [bufferLamports, programLamports, feedLamports] = await Promise.all([
+      rent(bufferLen),
+      rent(PROGRAM_LEN),
+      rent(feedLen),
+    ]);
+    const create = (newAccountPubkey: PublicKey, seed: string, lamports: bigint, space: number, programId: PublicKey) =>
+      SystemProgram.createAccountWithSeed({ fromPubkey: d.admin, newAccountPubkey, basePubkey: d.admin, seed, lamports, space, programId });
     return {
       instructions: [
-        create(buffer, BUFFER_SEED, bufferLen, loader),
+        create(buffer, BUFFER_SEED, bufferLamports, bufferLen, loader),
         LoaderV3Program.initializeBuffer({ sourceAccount: buffer, bufferAuthority: d.admin }),
         LoaderV3Program.write({ bufferAccount: buffer, bufferAuthority: d.admin, offset: 0, bytes: elf }),
-        create(d.program, d.manifest.seed, PROGRAM_LEN, loader),
+        create(d.program, d.manifest.seed, programLamports, PROGRAM_LEN, loader),
         LoaderV3Program.deployWithMaxDataLen({
           payerAccount: d.admin,
           programDataAccount: programdata,
@@ -187,17 +223,17 @@ export class Deploy<F extends readonly FieldLike[]> {
           maxDataLen: BigInt(elf.length),
         }),
         immutable(LoaderV3Program.setAuthority({ bufferOrProgramDataAccount: programdata, currentAuthority: d.admin })),
-        create(d.address, FEED_SEED, feedLen, d.program),
+        create(d.address, FEED_SEED, feedLamports, feedLen, d.program),
       ],
-      budget: d.feed.deployBudget(d.options.unitPrice),
+      config: d.feed.deployConfig(fee),
     };
   }
 
-  /** Exact budget, one transaction: writes the program, deploys it immutable, and creates the feed account. The admin signs and pays. */
-  async send(signers: readonly Signer[]): Promise<TransactionSignature> {
+  /** Exact v1 limits, one transaction: writes the program, deploys it immutable, and creates the feed account. The admin signs and pays. */
+  async send(admin: Signer): Promise<TransactionSignature> {
     const d = this.doppler;
-    expect(signers, d.admin);
-    const { instructions, budget } = await this.instructions();
-    return send(d.options.rpc, signers, d.admin, budgeted(d.options.unitPrice, budget, instructions));
+    expectAdmin(admin, d.admin);
+    const { instructions, config } = await this.instructions();
+    return send(d.options.rpc, admin, instructions, config);
   }
 }

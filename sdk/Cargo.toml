@@ -10,7 +10,6 @@ version = { workspace = true }
 [dependencies]
 doppler = { workspace = true }
 solana-client = { workspace = true }
-solana-compute-budget-interface = { workspace = true }
 solana-instruction = { workspace = true }
 solana-loader-v3-interface = { workspace = true }
 solana-message = { workspace = true }

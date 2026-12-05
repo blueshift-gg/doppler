@@ -12,7 +12,7 @@ mod schema;
 
 pub use bytemuck::{self, Pod, Zeroable};
 #[cfg(feature = "std")]
-pub use elf::generate;
+pub use elf::{elf_len, generate};
 #[cfg(feature = "std")]
 pub use schema::{feed_address, payload_size, program_address, update_data, Field, Manifest, Ty};
 

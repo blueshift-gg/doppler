@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::read_to_string("target/doppler.json")?.parse()?,
         SendOptions {
             rpc: &rpc,
-            unit_price: 1_000,
+            priority_fee: 1_000,
         },
     )?;
 
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         conf: 5_000_000,
         expo: -8,
     };
-    let signature = doppler.update(now_ms(), &price).send(&[&admin])?;
+    let signature = doppler.update(now_ms(), &price).send(&admin)?;
     println!("sent {signature}");
 
     let Reading {
